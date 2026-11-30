@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""
 ===============================================================================
-LOHUI V11.1.08 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
+LOHUI V11.1.09 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
 
 核心特性 (对标莉景天气 / Sunsetbot C1 专业版 4:3 无拉伸火烧云地图规范):
 1. 严格锁定 1/cos(35°) 真实地理纵横比 (4:3 标准横幅 2640x1980)，彻底消除中国版图纵向拉伸变形;
@@ -809,7 +809,7 @@ def js_round(val):
 
 
 def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km, rh, ray_trans, aod, win_rh=None, dd_val=None, win_dd=None, pp=0.0, wmo_code=0, win_fog_code=0, blh_m=600.0, pm25_val=22.0, pm10_val=35.0):
-    """单点核心物理算分函数 (V11.1.08 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
+    """单点核心物理算分函数 (V11.1.09 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
     high_cloud = float(high_cloud)
     mid_cloud = float(mid_cloud)
     low_mid_cloud = float(low_mid_cloud)
@@ -1333,28 +1333,13 @@ def compute_2d_gridded_raytracing_vividness(records, lats, lons, land_mask, is_s
                 # 青藏高原/川西高原/云贵高原高海拔洁净大气增益
                 ray_trans = min(99.0, ray_trans * 1.05)
 
-            # V11.1.08 盆地/平原 800hPa 蔽光灰云盖耦合门禁与西天近程受光云幕接力 (与小程序端 scoringCore.js 100% 同构)
-            clamp01 = lambda v: max(0.0, min(1.0, float(v)))
-            double_deck_upper = (clamp01((high_cloud - 58.0) / 8.0)
-                * clamp01((88.0 - high_cloud) / 10.0)
-                * clamp01((mid_cloud - 12.0) / 6.0)
-                * clamp01((54.0 - mid_cloud) / 6.0)
-                * clamp01((ray_trans - 70.0) / 4.0)
-                * clamp01((vis_km - 10.8) / 1.2))
-            is_local_basin_grey_lid = (double_deck_upper < 0.25 and vis_km < 31.5 and mid_cloud >= 38.0 and (high_cloud <= 64.0 or mid_cloud >= high_cloud * 0.75))
-
-            if is_local_basin_grey_lid:
-                low_mid_cloud = max(low_mid_cloud, float(min(54, js_round(mid_cloud * 0.84))))
-                ray_trans = min(ray_trans, 30.0)
-            elif high_cloud < 15.0 and mid_cloud < 20.0 and low_mid_cloud <= 12.0:
+            # V11.1.09 铁律2/14修复: 拆除遗留 is_local_basin_grey_lid 外部硬框（与 scoringCore.js 同构）与无云早退 continue，
+            # 确保晴空网格点正常走 compute_physical_score_point_py 并写入真实 q_grid/rt_grid（杜绝 0%/0%/0%/走廊75%/0分 幽灵快照）
+            if high_cloud < 15.0 and mid_cloud < 20.0 and low_mid_cloud <= 12.0:
                 if west_low_first <= 22.0 and (west_high_max >= 18.0 or west_mid_max >= 20.0):
                     clean_local_gate = max(0.0, (12.0 - low_mid_cloud) / 12.0)
                     high_cloud = max(high_cloud, float(js_round(west_high_max * 0.36 * clean_local_gate)))
                     mid_cloud = max(mid_cloud, float(js_round(west_mid_max * 0.34 * clean_local_gate)))
-
-            if high_cloud <= 0.5 and mid_cloud <= 0.5:
-                prob_grid[r, c] = 0.0
-                continue
 
             # 唯一真理源调用：直接调用经 1,500 点 + 多湿度全网格对拍验证的 compute_physical_score_point_py，彻底消灭二维网格内联副本漂移！
             quality = float(compute_physical_score_point_py(
@@ -1382,7 +1367,8 @@ def compute_2d_gridded_raytracing_vividness(records, lats, lons, land_mask, is_s
     _LAST_2D_METEO_FIELDS = {
         "q": q_grid, "hc": hc_grid, "mc": mc_grid, "lc": lc_grid,
         "vis": vis_grid, "rh": rh_grid, "rt": rt_grid, "aod": aod_grid,
-        "dd": dd_grid, "pp": pp_grid, "wmo": wmo_grid, "pm25": pm25_grid
+        "dd": dd_grid, "pp": pp_grid, "wmo": wmo_grid, "pm25": pm25_grid,
+        "land_mask": land_mask
     }
     return prob_grid
 
@@ -1429,7 +1415,22 @@ def _lookup_gitee_file_sha(owner, repo, path, token, headers, ssl_ctx):
 
 _LAST_2D_METEO_FIELDS = {}
 
-def _bilerp_2d(grid_arr, r0, r1, c0, c1, fu, fv):
+def _bilerp_2d(grid_arr, r0, r1, c0, c1, fu, fv, land_mask=None):
+    if land_mask is None and isinstance(_LAST_2D_METEO_FIELDS, dict):
+        land_mask = _LAST_2D_METEO_FIELDS.get("land_mask")
+    if land_mask is not None and land_mask.shape == grid_arr.shape:
+        w00 = (1.0 - fu) * (1.0 - fv) if bool(land_mask[r0, c0]) else 0.0
+        w01 = (1.0 - fu) * fv if bool(land_mask[r0, c1]) else 0.0
+        w10 = fu * (1.0 - fv) if bool(land_mask[r1, c0]) else 0.0
+        w11 = fu * fv if bool(land_mask[r1, c1]) else 0.0
+        w_sum = w00 + w01 + w10 + w11
+        if w_sum > 1e-6:
+            return (
+                w00 * float(grid_arr[r0, c0]) +
+                w01 * float(grid_arr[r0, c1]) +
+                w10 * float(grid_arr[r1, c0]) +
+                w11 * float(grid_arr[r1, c1])
+            ) / w_sum
     return (1.0 - fu) * ((1.0 - fv) * float(grid_arr[r0, c0]) + fv * float(grid_arr[r0, c1])) + \
            fu * ((1.0 - fv) * float(grid_arr[r1, c0]) + fv * float(grid_arr[r1, c1]))
 
@@ -2359,7 +2360,7 @@ def render_sunsetbot_map(target_date_str, is_sunrise=False, output_png=None, run
 
     if run_all_modes:
         print("=" * 78)
-        print(f"[LOHUI V11.1.08 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
+        print(f"[LOHUI V11.1.09 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
         print(f"  -> 数据源: ECMWF/GFS + CAMS气溶胶 + 风云四号(FY-4B)/CMA + 葵花-9号短波辐射")
         print(f"  -> 光路积分: 500km 连续20步射线积分 + DEM高原盆地遮挡修正 | 0.1分无损Uint16编码")
         print("=" * 78)
