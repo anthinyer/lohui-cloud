@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""
 ===============================================================================
-LOHUI V11.1.10 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
+LOHUI V11.1.11 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
 
 核心特性 (对标莉景天气 / Sunsetbot C1 专业版 4:3 无拉伸火烧云地图规范):
 1. 严格锁定 1/cos(35°) 真实地理纵横比 (4:3 标准横幅 2640x1980)，彻底消除中国版图纵向拉伸变形;
@@ -809,7 +809,7 @@ def js_round(val):
 
 
 def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km, rh, ray_trans, aod, win_rh=None, dd_val=None, win_dd=None, pp=0.0, wmo_code=0, win_fog_code=0, blh_m=600.0, pm25_val=22.0, pm10_val=35.0):
-    """单点核心物理算分函数 (V11.1.10 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
+    """单点核心物理算分函数 (V11.1.11 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
     high_cloud = float(high_cloud)
     mid_cloud = float(mid_cloud)
     low_mid_cloud = float(low_mid_cloud)
@@ -1562,6 +1562,116 @@ def compute_grid_hourly_diff_summary(new_grid, old_b64_token, land_mask, new_c33
     except Exception:
         return "较上期：全量四源高精光路场已实时刷新"
 
+
+def archive_daily_history_to_gitee(cities_337_dict, target_date_str):
+    """
+    LOHUI V11.1.11 铁律 13 云端 337 城月度历史霞光日历自动归档:
+    - 按月归档至 Gitee 同仓库 history_calendar_YYYY-MM.json (仅 ~45KB/月)
+    - 严禁修改或删除任何 d < target_date_str 的历史日期；
+    - 当日朝霞在北京时间 08:00 后永久锁定，当日晚霞在 19:00 后永久锁定。
+    """
+    if not cities_337_dict or not isinstance(cities_337_dict, dict) or not target_date_str or len(str(target_date_str)) < 10:
+        return False
+    cfg = CLOUD_SYNC_CONFIG.get("gitee", {})
+    if not cfg.get("enabled") or not cfg.get("owner") or not cfg.get("repo") or not cfg.get("access_token"):
+        return False
+    d_str = str(target_date_str)[:10]
+    ym = d_str[:7]
+    sr_str = cities_337_dict.get(f"{d_str}_sunrise", "")
+    ss_str = cities_337_dict.get(f"{d_str}_sunset", "")
+    if not sr_str and not ss_str:
+        return False
+
+    owner = cfg["owner"]
+    repo = cfg["repo"]
+    token = cfg["access_token"]
+    path = f"history_calendar_{ym}.json"
+    api_url = f"https://gitee.com/api/v5/repos/{owner}/{repo}/contents/{path}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 LOHUI-PC/11.1",
+        "Accept": "application/json",
+        "Content-Type": "application/json;charset=UTF-8"
+    }
+    ssl_ctx = ssl.create_default_context()
+
+    existing_days = {}
+    sha = None
+    try:
+        q_url = f"{api_url}?access_token={urllib.parse.quote(str(token))}"
+        req_get = urllib.request.Request(q_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req_get, timeout=20, context=ssl_ctx) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+            if isinstance(meta, dict):
+                sha = meta.get("sha")
+                raw_b64 = meta.get("content") or ""
+                if raw_b64:
+                    decoded = base64.b64decode(raw_b64).decode("utf-8", errors="ignore")
+                    parsed = json.loads(decoded)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("days"), dict):
+                        existing_days = parsed["days"]
+    except Exception:
+        pass
+
+    bj_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    bj_today = bj_now.strftime("%Y-%m-%d")
+    bj_hour = bj_now.hour
+
+    day_entry = dict(existing_days.get(d_str) or {})
+    changed = False
+
+    # 铁律 13: 绝不覆盖早于今天的已有历史日期，且当天朝霞 08:00 后 / 晚霞 19:00 后一旦锁定不再覆盖
+    if sr_str:
+        sr_locked = bool(day_entry.get("sunrise")) and (d_str < bj_today or (d_str == bj_today and bj_hour >= 8))
+        if not sr_locked and day_entry.get("sunrise") != sr_str:
+            day_entry["sunrise"] = sr_str
+            changed = True
+    if ss_str:
+        ss_locked = bool(day_entry.get("sunset")) and (d_str < bj_today or (d_str == bj_today and bj_hour >= 19))
+        if not ss_locked and day_entry.get("sunset") != ss_str:
+            day_entry["sunset"] = ss_str
+            changed = True
+
+    if not changed:
+        return True
+
+    existing_days[d_str] = day_entry
+    archive_obj = {
+        "schemaVersion": "1.0",
+        "month": ym,
+        "updatedAt": bj_now.isoformat(),
+        "updatedAtMs": int(time.time() * 1000),
+        "days": existing_days
+    }
+    raw_bytes = json.dumps(archive_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    b64_content = base64.b64encode(raw_bytes).decode("ascii")
+
+    for attempt in range(1, 3):
+        if attempt > 1:
+            sha = _lookup_gitee_file_sha(owner, repo, path, token, headers, ssl_ctx)
+        body = {
+            "access_token": token,
+            "content": b64_content,
+            "message": f"Archive LOHUI 337-city daily history calendar {d_str}"
+        }
+        if sha:
+            body["sha"] = sha
+        method = "PUT" if sha else "POST"
+        try:
+            req_put = urllib.request.Request(
+                api_url,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method=method
+            )
+            with urllib.request.urlopen(req_put, timeout=25, context=ssl_ctx) as resp:
+                resp_obj = json.loads(resp.read().decode("utf-8"))
+                new_sha = ((resp_obj.get("content") or {}).get("sha") or "")[:10]
+                print(f"[云端历史归档成功] 已同步 337 城 {d_str} 真实锁定分至 Gitee ({path}, SHA={new_sha})")
+                return True
+        except Exception as e:
+            print(f"  [Gitee 历史归档重试 {attempt}/2] ({path}): {e}", flush=True)
+    return False
+
 def upload_grid_to_gitee(compact_payload, date_str, ev_type, grids_dict=None, cities_337_dict=None, diff_summaries=None, cities_weather_dict=None):
     """将高精网格(含今明双日朝霞+晚霞全套4张网格)自动强制覆盖上传至 Gitee 公开仓库，确保与小程序 100% 同步"""
     cfg = CLOUD_SYNC_CONFIG.get("gitee", {})
@@ -1630,6 +1740,10 @@ def upload_grid_to_gitee(compact_payload, date_str, ev_type, grids_dict=None, ci
                 resp_obj = json.loads(resp.read().decode("utf-8"))
                 new_sha = ((resp_obj.get("content") or {}).get("sha") or "")[:10]
                 print(f"[云端同步成功] 已强制覆盖上传今明双日【朝霞+晚霞】全套 4 张高精网格至 Gitee ({owner}/{repo}/{path}, SHA={new_sha})！")
+                try:
+                    archive_daily_history_to_gitee(cities_337_dict, date_str)
+                except Exception as e_arch:
+                    print(f"  [云端历史归档跳过]: {e_arch}", flush=True)
                 return True
         except Exception as e:
             print(f"  [Gitee 同步重试 {attempt}/3] ({method}, sha={str(sha)[:8]}): {e}", flush=True)
@@ -2364,7 +2478,7 @@ def render_sunsetbot_map(target_date_str, is_sunrise=False, output_png=None, run
 
     if run_all_modes:
         print("=" * 78)
-        print(f"[LOHUI V11.1.10 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
+        print(f"[LOHUI V11.1.11 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
         print(f"  -> 数据源: ECMWF/GFS + CAMS气溶胶 + 风云四号(FY-4B)/CMA + 葵花-9号短波辐射")
         print(f"  -> 光路积分: 500km 连续20步射线积分 + DEM高原盆地遮挡修正 | 0.1分无损Uint16编码")
         print("=" * 78)
