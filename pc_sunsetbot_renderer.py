@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""
 ===============================================================================
-LOHUI V11.1.09 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
+LOHUI V11.1.10 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
 
 核心特性 (对标莉景天气 / Sunsetbot C1 专业版 4:3 无拉伸火烧云地图规范):
 1. 严格锁定 1/cos(35°) 真实地理纵横比 (4:3 标准横幅 2640x1980)，彻底消除中国版图纵向拉伸变形;
@@ -809,7 +809,7 @@ def js_round(val):
 
 
 def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km, rh, ray_trans, aod, win_rh=None, dd_val=None, win_dd=None, pp=0.0, wmo_code=0, win_fog_code=0, blh_m=600.0, pm25_val=22.0, pm10_val=35.0):
-    """单点核心物理算分函数 (V11.1.09 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
+    """单点核心物理算分函数 (V11.1.10 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
     high_cloud = float(high_cloud)
     mid_cloud = float(mid_cloud)
     low_mid_cloud = float(low_mid_cloud)
@@ -838,10 +838,10 @@ def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km
         * clamp01((36.0 - low_mid_cloud) / 8.0)
         * clamp01((ray_trans - 56.0) / 8.0))
 
-    is_local_basin_grey_lid = (double_deck_upper < 0.25 and vis_km < 31.5 and mid_cloud >= 38.0 and (high_cloud <= 64.0 or mid_cloud >= high_cloud * 0.75))
+    mid_corridor_block = clamp01((82.0 - ray_trans) / 20.0)
     raw_mid_shade = max(0.08, 1.0 - (min(1.0, (mid_cloud - 22.0) / 55.0) ** 1.10) * 0.88) if (vis_km < 31.5 and mid_cloud > 22.0) else 1.0
     continuous_mid_shade = raw_mid_shade + (1.0 - raw_mid_shade) * double_deck_upper
-    mid_occlude_high = min(0.28, continuous_mid_shade) if is_local_basin_grey_lid else continuous_mid_shade
+    mid_occlude_high = continuous_mid_shade
     high_visible = high_cloud * mid_occlude_high
     mid_visible = mid_cloud
 
@@ -861,7 +861,7 @@ def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km
 
     if double_deck_w < 0.99 and vis_km < 31.5 and mid_cloud >= 18.0:
         mid_ratio_gate = max(clamp01((38.0 - high_cloud) / 10.0), clamp01((mid_cloud - high_cloud * 0.58) / 10.0), clamp01((22.5 - vis_km) / 3.5) * clamp01((mid_cloud - high_cloud * 0.46) / 10.0))
-        mid_dom_w = clamp01((mid_cloud - 16.0) / 14.0) * clamp01((74.0 - high_cloud) / 12.0) * mid_ratio_gate * (1.0 - double_deck_w) * (1.0 - coastal_multilayer_w)
+        mid_dom_w = clamp01((mid_cloud - 16.0) / 14.0) * clamp01((74.0 - high_cloud) / 12.0) * mid_ratio_gate * (1.0 - double_deck_w) * (1.0 - coastal_multilayer_w) * mid_corridor_block
         self_shadow = max(0.38, 1.0 - (mid_cloud - 25.0) * 0.012) if mid_cloud > 25.0 else 1.0
         high_assist = min(6.5, high_visible * 0.16)
         mid_cap_canvas = (23.5 + high_assist) * self_shadow
@@ -981,9 +981,13 @@ def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km
     base_potential = (coupled + ambient) * f_corridor_choke
 
     f_low = 1.0
-    if is_local_basin_grey_lid:
-        lid_dom = min(1.0, max(0.20, (mid_cloud - 34.0) / 16.0)) * min(1.0, (72.0 - high_cloud) / 8.0)
-        f_low = max(0.16, 1.0 - lid_dom * 0.82)
+    basin_lid_base = (clamp01((31.5 - vis_km) / 3.0)
+        * clamp01((mid_cloud - 34.0) / 16.0)
+        * max(clamp01((70.0 - high_cloud) / 10.0), clamp01((mid_cloud - high_cloud * 0.72) / 10.0))
+        * (1.0 - double_deck_upper)
+        * mid_corridor_block)
+    if basin_lid_base > 0.001:
+        f_low = max(0.18, 1.0 - basin_lid_base * 0.82)
     if low_mid_cloud > 15.0:
         low_atten = max(0.0, 1.0 - ((low_mid_cloud - 15.0) / 57.0) ** 1.65)
         if low_mid_cloud >= 28.0 and low_mid_cloud >= high_cloud * 0.85:
@@ -1088,15 +1092,15 @@ def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km
             f_vis = max(0.03, (max(0.1, effective_vis_km) / 1.5) * 0.06)
 
     clear_air_w = clamp01((effective_vis_km - 10.0) / 3.0) * clamp01((86.0 - rh) / 6.0) * clamp01((0.45 - effective_aod) / 0.12)
-    if double_deck_w > 0.05:
-        f_aod = f_aod * (1.0 - double_deck_w) + max(f_aod, 0.95) * double_deck_w
-        f_vis = f_vis * (1.0 - double_deck_w) + max(f_vis, 0.96) * double_deck_w
-    elif underlit_flake_w > 0.05:
-        f_aod = f_aod * (1.0 - underlit_flake_w) + max(f_aod, 0.94) * underlit_flake_w
-        f_vis = f_vis * (1.0 - underlit_flake_w) + max(f_vis, 0.95) * underlit_flake_w
-    elif high_cloud >= 30.0:
+    if high_cloud >= 30.0:
         clean_boost = clamp01((high_cloud - 28.0) / 10.0) * clamp01((45.0 - low_mid_cloud) / 15.0) * clear_air_w
         f_aod = min(1.0, f_aod * (1.0 + 0.02 * clean_boost))
+    if double_deck_w > 0.01:
+        f_aod = f_aod * (1.0 - double_deck_w) + max(f_aod, 0.95) * double_deck_w
+        f_vis = f_vis * (1.0 - double_deck_w) + max(f_vis, 0.96) * double_deck_w
+    elif underlit_flake_w > 0.01:
+        f_aod = f_aod * (1.0 - underlit_flake_w) + max(f_aod, 0.94) * underlit_flake_w
+        f_vis = f_vis * (1.0 - underlit_flake_w) + max(f_vis, 0.95) * underlit_flake_w
 
     safe_dew = min(1.02, f_dew) if f_dew > 1.0 else f_dew
     score_val = js_round(base_potential * f_low * f_aod * f_vis * safe_dew)
@@ -2360,7 +2364,7 @@ def render_sunsetbot_map(target_date_str, is_sunrise=False, output_png=None, run
 
     if run_all_modes:
         print("=" * 78)
-        print(f"[LOHUI V11.1.09 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
+        print(f"[LOHUI V11.1.10 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
         print(f"  -> 数据源: ECMWF/GFS + CAMS气溶胶 + 风云四号(FY-4B)/CMA + 葵花-9号短波辐射")
         print(f"  -> 光路积分: 500km 连续20步射线积分 + DEM高原盆地遮挡修正 | 0.1分无损Uint16编码")
         print("=" * 78)
