@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""
 ===============================================================================
-LOHUI V11.1.12 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
+LOHUI V11.1.13 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
 
 核心特性 (对标莉景天气 / Sunsetbot C1 专业版 4:3 无拉伸火烧云地图规范):
 1. 严格锁定 1/cos(35°) 真实地理纵横比 (4:3 标准横幅 2640x1980)，彻底消除中国版图纵向拉伸变形;
@@ -37,6 +37,8 @@ import urllib.error
 import numpy as np
 from scipy.ndimage import gaussian_filter
 import matplotlib
+import io
+import matplotlib.image as mpimg
 import matplotlib.pyplot as plt
 import matplotlib.font_manager as fm
 from matplotlib.colors import LinearSegmentedColormap
@@ -488,6 +490,230 @@ def build_supplemental_mesh_points(land_mask, lats, lons, city_list):
     return extra_pts
 
 
+
+# ===============================================================================
+# V11.1.13 零成本三路抗NWP误差同化引擎:
+#   1) 5模式中位数/截尾均值集合融合 (ECMWF + GFS + ICON + JMA-5km + CMA) + 模式置信度
+#   2) 免费 NOAA AviationWeather 全国 45 机场 METAR 实时云量/能见度临近同化 (T±2.5h)
+#   3) 免费 NICT 葵花-9号 (Himawari-9) 实时红外云图走廊云缝透光校验 (100~350km)
+# ===============================================================================
+_ENSEMBLE_CLOUD_MODELS = (
+    "ecmwf_ifs025",
+    "gfs_seamless",
+    "icon_seamless",
+    "jma_seamless",
+    "cma_grapes_global",
+)
+
+_CHINA_METAR_STATIONS = {
+    "ZBAA": (40.080, 116.585), "ZBAD": (39.509, 116.411), "ZBTJ": (39.124, 117.346),
+    "ZBSJ": (38.281, 114.697), "ZBYN": (37.747, 112.628), "ZSPD": (31.143, 121.805),
+    "ZSSS": (31.198, 121.336), "ZSHC": (30.229, 120.434), "ZSNB": (29.827, 121.462),
+    "ZSWZ": (27.912, 120.852), "ZSNJ": (31.742, 118.862), "ZSNT": (32.071, 120.976),
+    "ZSOF": (31.987, 116.976), "ZSFZ": (25.935, 119.663), "ZSAM": (24.544, 118.128),
+    "ZSQZ": (24.796, 118.590), "ZSCN": (28.865, 115.900), "ZSJN": (36.857, 117.216),
+    "ZSQD": (36.366, 120.095), "ZSYT": (37.659, 120.979), "ZSWH": (37.187, 122.229),
+    "ZHCC": (34.520, 113.841), "ZHHH": (30.784, 114.208), "ZGHA": (28.189, 113.220),
+    "ZGGG": (23.392, 113.299), "ZGSZ": (22.639, 113.811), "ZGSD": (22.006, 113.376),
+    "ZGOW": (23.552, 116.503), "ZGSY": (21.214, 110.358), "ZGNN": (22.608, 108.172),
+    "ZJHK": (19.935, 110.459), "ZJSY": (18.303, 109.412), "ZUUU": (30.578, 103.947),
+    "ZUCK": (29.719, 106.642), "ZUGY": (26.539, 106.801), "ZPPP": (25.102, 102.929),
+    "ZULS": (29.298, 90.912),  "ZLXY": (34.447, 108.752), "ZLLL": (36.515, 103.620),
+    "ZLIC": (38.322, 106.393), "ZLXN": (36.528, 102.043), "ZWWW": (43.907, 87.474),
+    "ZYHB": (45.623, 126.250), "ZYCC": (43.996, 125.685), "ZYTX": (41.640, 123.483),
+    "ZYTL": (38.966, 121.539),
+}
+
+_METAR_CACHE = {"fetched_ts": 0.0, "obs": []}
+_HIMAWARI_IR_CACHE = {"fetched_ts": 0.0, "tile": None, "obs_utc": None}
+
+
+def _robust_ensemble_cloud_fusion(vals):
+    """5模式抗幻觉截尾均值/中位数融合：自动剔除单模式虚报或漏报离群值"""
+    clean = sorted(float(v) for v in vals if v is not None)
+    n = len(clean)
+    if n == 0:
+        return 0.0, 0.0
+    if n == 1:
+        return round(clean[0], 1), 0.0
+    mean_all = sum(clean) / n
+    spread = math.sqrt(sum((x - mean_all) ** 2 for x in clean) / n)
+    if n >= 4:
+        core = clean[1:-1]
+        fused = sum(core) / len(core)
+    elif n == 3:
+        fused = clean[1]
+    else:
+        fused = clean[0] * 0.5 + clean[1] * 0.5
+    return round(max(0.0, min(100.0, fused)), 1), round(spread, 1)
+
+
+def _decode_metar_item(item):
+    """解析 NOAA AviationWeather 单条 JSON METAR 实况云层与能见度"""
+    icao = str(item.get("icaoId") or "").upper()
+    if icao not in _CHINA_METAR_STATIONS:
+        return None
+    lat, lon = _CHINA_METAR_STATIONS[icao]
+    obs_ts = item.get("obsTime")
+    if obs_ts is None:
+        return None
+    try:
+        obs_ts = float(obs_ts)
+    except Exception:
+        return None
+    raw_ob = str(item.get("rawOb") or "")
+    is_clear = any(tok in raw_ob for tok in (" CAVOK", " SKC", " CLR", " NSC", " NCD"))
+    cover_map = {"FEW": 18.0, "SCT": 42.0, "BKN": 74.0, "OVC": 96.0, "VV": 100.0}
+    lc_obs, mc_obs, hc_obs = 0.0, 0.0, 0.0
+    clouds = item.get("clouds") or []
+    has_cloud_field = False
+    for c in clouds:
+        if not isinstance(c, dict):
+            continue
+        cov = str(c.get("cover") or "").upper()
+        if cov in ("SKC", "CLR", "CAVOK", "NSC", "NCD"):
+            is_clear = True
+            has_cloud_field = True
+            continue
+        if cov in cover_map:
+            has_cloud_field = True
+            pct = cover_map[cov]
+            base_ft = c.get("base")
+            if base_ft is None or float(base_ft) < 6500.0:
+                lc_obs = max(lc_obs, pct)
+            elif float(base_ft) < 20000.0:
+                mc_obs = max(mc_obs, pct)
+            else:
+                hc_obs = max(hc_obs, pct)
+    if not has_cloud_field and not is_clear:
+        return None
+    vis_km = None
+    vis_raw = item.get("visib")
+    if vis_raw is not None:
+        try:
+            vs = str(vis_raw).replace("+", "").strip()
+            vis_sm = float(vs)
+            vis_km = round(vis_sm * 1.60934, 1)
+        except Exception:
+            vis_km = None
+    return {
+        "icao": icao, "lat": lat, "lon": lon, "obs_ts": obs_ts,
+        "is_clear": bool(is_clear and lc_obs == 0.0 and mc_obs == 0.0 and hc_obs == 0.0),
+        "lc": lc_obs, "mc": mc_obs, "hc": hc_obs, "vis_km": vis_km
+    }
+
+
+def _fetch_china_metar_observations():
+    """零成本拉取全国 45 个主要民航机场实时 METAR 实况观测 (单次运行内存缓存)"""
+    now_ts = time.time()
+    if now_ts - _METAR_CACHE["fetched_ts"] < 600.0:
+        return _METAR_CACHE["obs"]
+    ids_str = ",".join(sorted(_CHINA_METAR_STATIONS.keys()))
+    url = f"https://aviationweather.gov/api/data/metar?ids={ids_str}&format=json"
+    obs_list = []
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "LOHUI-Nowcast/11.1.13"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, list):
+                for item in data:
+                    parsed = _decode_metar_item(item)
+                    if parsed:
+                        obs_list.append(parsed)
+        print(f"  [METAR 实况同化] 成功拉取全国 {len(obs_list)} 个机场实时观测报文")
+    except Exception as e:
+        print(f"  [METAR 实况跳过] 免费机场报文接口暂不可用，优雅回退至 5 模式集合: {e}")
+    _METAR_CACHE["fetched_ts"] = now_ts
+    _METAR_CACHE["obs"] = obs_list
+    return obs_list
+
+
+def _fetch_himawari_ir_tile():
+    """零成本拉取 NICT 葵花-9号 (Himawari-9) 实时红外云图左上象限切片 (覆盖中国全境, ~60KB)"""
+    now_ts = time.time()
+    if now_ts - _HIMAWARI_IR_CACHE["fetched_ts"] < 600.0:
+        return _HIMAWARI_IR_CACHE["tile"], _HIMAWARI_IR_CACHE["obs_utc"]
+    tile_arr = None
+    obs_utc = None
+    try:
+        meta_url = "https://himawari8-dl.nict.go.jp/himawari8/img/INFRARED_FULL/latest.json"
+        req_m = urllib.request.Request(meta_url, headers={"User-Agent": "LOHUI-SatIR/11.1.13"})
+        with urllib.request.urlopen(req_m, timeout=8) as resp_m:
+            meta = json.loads(resp_m.read().decode("utf-8"))
+        date_str = str(meta.get("date") or "").strip()
+        if date_str:
+            obs_utc = datetime.datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+            ymd = obs_utc.strftime("%Y/%m/%d")
+            hms = obs_utc.strftime("%H%M%S")
+            tile_url = f"https://himawari8-dl.nict.go.jp/himawari8/img/INFRARED_FULL/2d/550/{ymd}/{hms}_0_0.png"
+            req_t = urllib.request.Request(tile_url, headers={"User-Agent": "LOHUI-SatIR/11.1.13"})
+            with urllib.request.urlopen(req_t, timeout=10) as resp_t:
+                raw_png = resp_t.read()
+            img = mpimg.imread(io.BytesIO(raw_png))
+            if img.ndim == 3:
+                tile_arr = np.mean(img[:, :, :3], axis=2).astype(np.float32)
+            else:
+                tile_arr = img.astype(np.float32)
+            if tile_arr.max() > 1.5:
+                tile_arr = tile_arr / 255.0
+            print(f"  [葵花-9号卫星红外] 成功加载实时红外云图切片 ({date_str} UTC, shape={tile_arr.shape})")
+    except Exception as e:
+        print(f"  [葵花-9号卫星跳过] 实时红外云图暂不可用，保持 NWP 走廊光路: {e}")
+    _HIMAWARI_IR_CACHE["fetched_ts"] = now_ts
+    _HIMAWARI_IR_CACHE["tile"] = tile_arr
+    _HIMAWARI_IR_CACHE["obs_utc"] = obs_utc
+    return tile_arr, obs_utc
+
+
+def _latlon_to_himawari_00_px(lat_deg, lon_deg, tile_size=550):
+    """将中国区域经纬度投影至葵花-9号 (140.7°E) 2d 全圆盘左上象限 _0_0 切片像素坐标"""
+    lat_r = math.radians(lat_deg)
+    lon_r = math.radians(lon_deg - 140.7)
+    phi = math.atan(0.99330562 * math.tan(lat_r))
+    cos_p = math.cos(phi)
+    sin_p = math.sin(phi)
+    r_c = 6356.7523 / math.sqrt(1.0 - 0.00669438 * cos_p * cos_p)
+    s_x = 42164.16 - r_c * cos_p * math.cos(lon_r)
+    s_y = -r_c * cos_p * math.sin(lon_r)
+    s_z = r_c * sin_p
+    s_n = math.sqrt(s_x * s_x + s_y * s_y + s_z * s_z)
+    if s_n <= 0.0:
+        return None
+    x_ang = math.atan(-s_y / s_x)
+    y_ang = math.asin(max(-1.0, min(1.0, s_z / s_n)))
+    alpha_max = 0.151844
+    u = 0.5 + x_ang / (2.0 * alpha_max)
+    v = 0.5 - y_ang / (2.0 * alpha_max)
+    if 0.0 <= u < 0.5 and 0.0 <= v < 0.5:
+        px = int(min(tile_size - 1, max(0, round(u * 2.0 * tile_size))))
+        py = int(min(tile_size - 1, max(0, round(v * 2.0 * tile_size))))
+        return px, py
+    return None
+
+
+def _sample_himawari_corridor_trans(tile_arr, lat_deg, lon_deg, u_north, u_east):
+    """沿太阳方位角 100~350km 采样葵花-9号真实红外云顶亮度，识别真实云缝透光率 (0~100%)"""
+    if tile_arr is None:
+        return None
+    cos_lat = max(0.25, math.cos(math.radians(lat_deg)))
+    tile_h, tile_w = tile_arr.shape[:2]
+    samples = []
+    for d_km in (100.0, 150.0, 200.0, 260.0, 320.0):
+        s_lat = lat_deg + (d_km * u_north) / 111.32
+        s_lon = lon_deg + (d_km * u_east) / (111.32 * cos_lat)
+        pt = _latlon_to_himawari_00_px(s_lat, s_lon, tile_w)
+        if pt is None:
+            continue
+        px, py = pt
+        if 0 <= py < tile_h and 0 <= px < tile_w:
+            lum = float(tile_arr[py, px])
+            t_step = max(0.08, min(0.98, 1.0 - max(0.0, (lum - 0.28) / 0.48)))
+            samples.append(t_step)
+    if not samples:
+        return None
+    return round(100.0 * (sum(samples) / len(samples)), 1)
+
+
 def _fetch_open_meteo_chunk_with_retry(chunk, start_date_str, end_date_str):
     """拉取第 1 & 3 路数据源: ECMWF IFS + GFS 多层云高/温湿能见度/边界层 + 葵花-9号(Himawari-9)短波直射与散射辐射"""
     lats = ",".join(f"{pt[1]:.3f}" for pt in chunk)
@@ -517,7 +743,10 @@ def _fetch_open_meteo_chunk_with_retry(chunk, start_date_str, end_date_str):
                         "pm10_arr": [],
                         "cma_hc_arr": [],
                         "cma_mc_arr": [],
-                        "cma_lc_arr": []
+                        "cma_lc_arr": [],
+                        "ens_hc_map": {},
+                        "ens_mc_map": {},
+                        "ens_lc_map": {}
                     })
                 return entries
         except Exception as e:
@@ -564,16 +793,53 @@ def _fetch_single_batch_data(batch, start_date_str, end_date_str):
             if aq_attempt == 1:
                 time.sleep(0.5)
 
-    # 第 4 路: 中国气象局 CMA GRAPES / 风云四号 (FY-4B) 卫星同化高/中/低云场
-    cma_url = (
+    # 第 4 路 (V11.1.13 升级): 5模式免费集合云量 (ECMWF + GFS + ICON + JMA-5km + CMA)，单次请求零额外费用
+    ens_models_param = ",".join(_ENSEMBLE_CLOUD_MODELS)
+    ens_url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lats}&longitude={lons}"
         f"&hourly=cloud_cover_high,cloud_cover_mid,cloud_cover_low"
-        f"&models=cma_grapes_global&timezone=Asia%2FShanghai&start_date={start_date_str}&end_date={end_date_str}"
+        f"&models={ens_models_param}&timezone=Asia%2FShanghai&start_date={start_date_str}&end_date={end_date_str}"
     )
-    for cma_attempt in range(1, 3):
+    ens_ok = False
+    for ens_attempt in range(1, 3):
         try:
-            req_cma = urllib.request.Request(cma_url, headers={"User-Agent": "Mozilla/5.0 LOHUI-PC-Pro/11.0.36"})
-            with urllib.request.urlopen(req_cma, timeout=20) as resp_cma:
+            req_ens = urllib.request.Request(ens_url, headers={"User-Agent": "Mozilla/5.0 LOHUI-PC-Pro/11.1.13"})
+            with urllib.request.urlopen(req_ens, timeout=24) as resp_ens:
+                ens_data = json.loads(resp_ens.read().decode("utf-8"))
+                ens_items = ens_data if isinstance(ens_data, list) else [ens_data]
+                for entry, ens_item in zip(batch_entries, ens_items):
+                    eh = ens_item.get("hourly", {})
+                    hc_map, mc_map, lc_map = {}, {}, {}
+                    for m_name in _ENSEMBLE_CLOUD_MODELS:
+                        arr_h = eh.get(f"cloud_cover_high_{m_name}")
+                        arr_m = eh.get(f"cloud_cover_mid_{m_name}")
+                        arr_l = eh.get(f"cloud_cover_low_{m_name}")
+                        if arr_h:
+                            hc_map[m_name] = arr_h
+                        if arr_m:
+                            mc_map[m_name] = arr_m
+                        if arr_l:
+                            lc_map[m_name] = arr_l
+                    entry["ens_hc_map"] = hc_map
+                    entry["ens_mc_map"] = mc_map
+                    entry["ens_lc_map"] = lc_map
+                    entry["cma_hc_arr"] = hc_map.get("cma_grapes_global") or []
+                    entry["cma_mc_arr"] = mc_map.get("cma_grapes_global") or []
+                    entry["cma_lc_arr"] = lc_map.get("cma_grapes_global") or []
+                ens_ok = True
+                break
+        except Exception:
+            if ens_attempt == 1:
+                time.sleep(0.6)
+    if not ens_ok:
+        cma_url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={lats}&longitude={lons}"
+            f"&hourly=cloud_cover_high,cloud_cover_mid,cloud_cover_low"
+            f"&models=cma_grapes_global&timezone=Asia%2FShanghai&start_date={start_date_str}&end_date={end_date_str}"
+        )
+        try:
+            req_cma = urllib.request.Request(cma_url, headers={"User-Agent": "Mozilla/5.0 LOHUI-PC-Pro/11.1.13"})
+            with urllib.request.urlopen(req_cma, timeout=18) as resp_cma:
                 cma_data = json.loads(resp_cma.read().decode("utf-8"))
                 cma_items = cma_data if isinstance(cma_data, list) else [cma_data]
                 for entry, cma_item in zip(batch_entries, cma_items):
@@ -581,10 +847,8 @@ def _fetch_single_batch_data(batch, start_date_str, end_date_str):
                     entry["cma_hc_arr"] = ch.get("cloud_cover_high_cma_grapes_global") or ch.get("cloud_cover_high") or []
                     entry["cma_mc_arr"] = ch.get("cloud_cover_mid_cma_grapes_global") or ch.get("cloud_cover_mid") or []
                     entry["cma_lc_arr"] = ch.get("cloud_cover_low_cma_grapes_global") or ch.get("cloud_cover_low") or []
-                break
         except Exception:
-            if cma_attempt == 1:
-                time.sleep(0.5)
+            pass
 
     return batch_entries
 
@@ -712,22 +976,52 @@ def extract_event_records_from_raw(raw_nodes, day_offset=0, is_sunrise=False):
         if len(pm10_arr) > idx and pm10_arr[idx] is not None:
             pm10_val = float(pm10_arr[idx])
 
-        # 融合第 4 路: 中国气象局 CMA GRAPES / 风云四号 (FY-4B) 高/中/低云同化场
-        cma_hc_arr = entry.get("cma_hc_arr") or []
-        cma_mc_arr = entry.get("cma_mc_arr") or []
-        cma_lc_arr = entry.get("cma_lc_arr") or []
-        if len(cma_hc_arr) > idx and cma_hc_arr[idx] is not None:
-            cma_hc = float(cma_hc_arr[idx])
-            cma_mc = float(cma_mc_arr[idx]) if (len(cma_mc_arr) > idx and cma_mc_arr[idx] is not None) else mc
-            cma_lc = float(cma_lc_arr[idx]) if (len(cma_lc_arr) > idx and cma_lc_arr[idx] is not None) else lc
-            # 与小程序 mergeSpotCmaIntoWeatherPackage 协同: 当欧美模式漏报薄卷云(<=15%)而风云四号检出高/中云画布(>=26%)且低云不封死时强力补正，常规状态执行 0.75:0.25 多模集合加权
-            if (hc + mc) <= 15.0 and (cma_hc + cma_mc) >= 26.0 and cma_lc <= 42.0:
-                hc = round(hc * 0.40 + cma_hc * 0.60, 1)
-                mc = round(mc * 0.40 + cma_mc * 0.60, 1)
-            else:
-                hc = round(hc * 0.76 + cma_hc * 0.24, 1)
-                mc = round(mc * 0.76 + cma_mc * 0.24, 1)
-                lc = round(lc * 0.82 + cma_lc * 0.18, 1)
+        # V11.1.13 融合第 4 路: 5模式中位数/截尾均值集合融合 (ECMWF + GFS + ICON + JMA-5km + CMA) + 模式置信度
+        ens_hc_map = entry.get("ens_hc_map") or {}
+        ens_mc_map = entry.get("ens_mc_map") or {}
+        ens_lc_map = entry.get("ens_lc_map") or {}
+        hc_vals = [hc]
+        mc_vals = [mc]
+        lc_vals = [lc]
+        upper_vals = [hc + mc]
+        for m_name in _ENSEMBLE_CLOUD_MODELS:
+            ah = ens_hc_map.get(m_name) or []
+            am = ens_mc_map.get(m_name) or []
+            al = ens_lc_map.get(m_name) or []
+            vh = float(ah[idx]) if (len(ah) > idx and ah[idx] is not None) else None
+            vm = float(am[idx]) if (len(am) > idx and am[idx] is not None) else None
+            vl = float(al[idx]) if (len(al) > idx and al[idx] is not None) else None
+            if vh is not None:
+                hc_vals.append(vh)
+            if vm is not None:
+                mc_vals.append(vm)
+            if vl is not None:
+                lc_vals.append(vl)
+            if vh is not None or vm is not None:
+                upper_vals.append((vh or 0.0) + (vm or 0.0))
+
+        ensemble_spread = 0.0
+        if len(hc_vals) >= 3:
+            hc, _ = _robust_ensemble_cloud_fusion(hc_vals)
+            mc, _ = _robust_ensemble_cloud_fusion(mc_vals)
+            lc, _ = _robust_ensemble_cloud_fusion(lc_vals)
+            _, ensemble_spread = _robust_ensemble_cloud_fusion(upper_vals)
+        else:
+            cma_hc_arr = entry.get("cma_hc_arr") or []
+            cma_mc_arr = entry.get("cma_mc_arr") or []
+            cma_lc_arr = entry.get("cma_lc_arr") or []
+            if len(cma_hc_arr) > idx and cma_hc_arr[idx] is not None:
+                cma_hc = float(cma_hc_arr[idx])
+                cma_mc = float(cma_mc_arr[idx]) if (len(cma_mc_arr) > idx and cma_mc_arr[idx] is not None) else mc
+                cma_lc = float(cma_lc_arr[idx]) if (len(cma_lc_arr) > idx and cma_lc_arr[idx] is not None) else lc
+                if (hc + mc) <= 15.0 and (cma_hc + cma_mc) >= 26.0 and cma_lc <= 42.0:
+                    hc = round(hc * 0.40 + cma_hc * 0.60, 1)
+                    mc = round(mc * 0.40 + cma_mc * 0.60, 1)
+                else:
+                    hc = round(hc * 0.76 + cma_hc * 0.24, 1)
+                    mc = round(mc * 0.76 + cma_mc * 0.24, 1)
+                    lc = round(lc * 0.82 + cma_lc * 0.18, 1)
+        cloud_confidence = "HIGH" if ensemble_spread <= 15.0 else ("MEDIUM" if ensemble_spread <= 30.0 else "LOW")
 
         # 融合第 3 路: 葵花-9号 (Himawari-9) 短波辐射通量反演散射比 Kd 与透光修正
         sw_list = h.get("shortwave_radiation") or []
@@ -749,14 +1043,57 @@ def extract_event_records_from_raw(raw_nodes, day_offset=0, is_sunrise=False):
                     # 死黑厚云/浓雾漫射锁死
                     lc = max(lc, 62.0)
 
+        # V11.1.13 融合第 5 路: 当日 T±2.5h 全国机场 METAR 实时云量/能见度同化 (55km 高斯权重，根治单点云量虚报/漏报)
+        eff_vis_km = min(vis_km, win_min_vis if win_min_vis < 10.0 else vis_km)
+        if day_offset == 0:
+            metar_list = _fetch_china_metar_observations()
+            if metar_list:
+                time_arr = h.get("time") or []
+                target_ts = None
+                if len(time_arr) > idx and time_arr[idx]:
+                    try:
+                        dt_bj = datetime.datetime.strptime(str(time_arr[idx])[:16], "%Y-%m-%dT%H:%M").replace(
+                            tzinfo=datetime.timezone(datetime.timedelta(hours=8))
+                        )
+                        target_ts = dt_bj.timestamp()
+                    except Exception:
+                        target_ts = None
+                if target_ts is not None:
+                    best_m = None
+                    best_d = 55.0
+                    cos_l = max(0.25, math.cos(math.radians(clat)))
+                    for m_obs in metar_list:
+                        if abs(m_obs["obs_ts"] - target_ts) > 9000.0:
+                            continue
+                        d_km = math.hypot((clat - m_obs["lat"]) * 111.32, (clon - m_obs["lon"]) * 111.32 * cos_l)
+                        if d_km < best_d:
+                            best_d = d_km
+                            best_m = m_obs
+                    if best_m is not None:
+                        w_m = 0.72 * math.exp(-((best_d / 38.0) ** 2))
+                        if best_m["is_clear"]:
+                            hc = round(hc * (1.0 - w_m), 1)
+                            mc = round(mc * (1.0 - w_m), 1)
+                            lc = round(lc * (1.0 - w_m), 1)
+                        else:
+                            if best_m["lc"] > 0.0:
+                                lc = round(lc * (1.0 - w_m) + best_m["lc"] * w_m, 1)
+                            if best_m["mc"] > 0.0:
+                                mc = round(mc * (1.0 - w_m) + best_m["mc"] * w_m, 1)
+                            if best_m["hc"] > 0.0:
+                                hc = round(hc * (1.0 - w_m) + best_m["hc"] * w_m, 1)
+                        if best_m["vis_km"] is not None and best_m["vis_km"] < 8.0:
+                            eff_vis_km = round(min(eff_vis_km, eff_vis_km * (1.0 - w_m) + best_m["vis_km"] * w_m), 2)
+
         records.append({
             "name": cname, "lat": clat, "lon": clon, "hour": idx,
-            "hc": hc, "mc": mc, "lc": lc, "vis_km": min(vis_km, win_min_vis if win_min_vis < 10.0 else vis_km),
+            "hc": hc, "mc": mc, "lc": lc, "vis_km": eff_vis_km,
             "rh": rh, "win_max_rh": win_max_rh,
             "dd": max(0.0, temp2m - dew2m), "win_min_dd": win_min_dd,
             "pp": pp, "wmo": wmo, "win_fog_code": win_fog_code,
             "blh": min(blh, win_min_blh),
-            "aod": aod_val, "pm25": pm25_val, "pm10": pm10_val
+            "aod": aod_val, "pm25": pm25_val, "pm10": pm10_val,
+            "ensemble_spread": ensemble_spread, "cloud_confidence": cloud_confidence
         })
     return records
 
@@ -809,7 +1146,7 @@ def js_round(val):
 
 
 def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km, rh, ray_trans, aod, win_rh=None, dd_val=None, win_dd=None, pp=0.0, wmo_code=0, win_fog_code=0, blh_m=600.0, pm25_val=22.0, pm10_val=35.0):
-    """单点核心物理算分函数 (V11.1.12 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
+    """单点核心物理算分函数 (V11.1.13 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
     high_cloud = float(high_cloud)
     mid_cloud = float(mid_cloud)
     low_mid_cloud = float(low_mid_cloud)
@@ -1131,6 +1468,9 @@ def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km
 
 
 def compute_2d_gridded_raytracing_vividness(records, lats, lons, land_mask, is_sunrise=False):
+    _sat_ir_tile, _sat_ir_utc = _fetch_himawari_ir_tile()
+    if _sat_ir_utc is not None and abs(time.time() - _sat_ir_utc.timestamp()) > 7200.0:
+        _sat_ir_tile = None
     """
     100% 严格对齐小程序端 scoringCore.js (computePhysicalScore) 的二维网格光路追踪与连乘门控物理引擎:
     - 彻底废除旧版 38*f_canvas + 34*f_corridor + 16*f_vis + 12*f_aod 线性相加假公式(该公式导致无云或1.8km大雾天仍虚高至70+分)!
@@ -1329,6 +1669,11 @@ def compute_2d_gridded_raytracing_vividness(records, lats, lons, land_mask, is_s
             serial_ceiling = min(near_mid_min_trans * 1.12 + 0.06, far_wall_bottleneck * 1.22 + 0.10)
             effective_corridor_trans = min(corridor_trans_acc, 0.35 * corridor_trans_acc + 0.65 * serial_ceiling)
             ray_trans = max(5.0, min(99.0, effective_corridor_trans * 100.0))
+            # V11.1.13 葵花-9号实时红外云图 100~350km 走廊云缝校验 (仅在实时切片新鲜且与NWP分歧>18%时平滑校准)
+            if _sat_ir_tile is not None:
+                sat_ct = _sample_himawari_corridor_trans(_sat_ir_tile, lat, float(lons[c]), u_north, u_east)
+                if sat_ct is not None and abs(sat_ct - ray_trans) > 18.0:
+                    ray_trans = max(5.0, min(99.0, ray_trans * 0.72 + sat_ct * 0.28))
             # 内置 DEM 高原/盆地边缘东西向地形遮挡角与高海拔大气通透修正 (无需外部请求)
             if 28.0 <= lat <= 32.8 and 102.5 <= float(lons[c]) <= 104.8 and not is_sunrise:
                 # 四川盆地西缘 (成都-雅安-乐山一线) 西望横断山脉/贡嘎山脊低仰角遮挡修正
@@ -1565,7 +1910,7 @@ def compute_grid_hourly_diff_summary(new_grid, old_b64_token, land_mask, new_c33
 
 def archive_daily_history_to_gitee(cities_337_dict, target_date_str):
     """
-    LOHUI V11.1.12 铁律 13 云端 337 城月度历史霞光日历自动归档:
+    LOHUI V11.1.13 铁律 13 云端 337 城月度历史霞光日历自动归档:
     - 按月归档至 Gitee 同仓库 history_calendar_YYYY-MM.json (仅 ~45KB/月)
     - 严禁修改或删除任何 d < target_date_str 的历史日期；
     - 当日朝霞在北京时间 08:00 后永久锁定，当日晚霞在 19:00 后永久锁定。
@@ -2478,8 +2823,8 @@ def render_sunsetbot_map(target_date_str, is_sunrise=False, output_png=None, run
 
     if run_all_modes:
         print("=" * 78)
-        print(f"[LOHUI V11.1.12 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
-        print(f"  -> 数据源: ECMWF/GFS + CAMS气溶胶 + 风云四号(FY-4B)/CMA + 葵花-9号短波辐射")
+        print(f"[LOHUI V11.1.13 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
+        print(f"  -> 数据源: 5模式集合(ECMWF/GFS/ICON/JMA-5km/CMA) + CAMS气溶胶 + 全国45机场METAR实况 + 葵花-9号实时红外云缝")
         print(f"  -> 光路积分: 500km 连续20步射线积分 + DEM高原盆地遮挡修正 | 0.1分无损Uint16编码")
         print("=" * 78)
         raw_nodes = fetch_multi_source_weather_raw_batches(all_nodes, target_date_str, tmr_date_str, progress_cb=progress_cb)
