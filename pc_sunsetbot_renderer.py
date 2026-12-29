@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""
 ===============================================================================
-LOHUI V11.1.13 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
+LOHUI V11.1.14 · PC 端高精二维网格三维光路追踪火烧云制图与云端全员分发引擎
 
 核心特性 (对标莉景天气 / Sunsetbot C1 专业版 4:3 无拉伸火烧云地图规范):
 1. 严格锁定 1/cos(35°) 真实地理纵横比 (4:3 标准横幅 2640x1980)，彻底消除中国版图纵向拉伸变形;
@@ -492,7 +492,7 @@ def build_supplemental_mesh_points(land_mask, lats, lons, city_list):
 
 
 # ===============================================================================
-# V11.1.13 零成本三路抗NWP误差同化引擎:
+# V11.1.14 零成本三路抗NWP误差同化引擎:
 #   1) 5模式中位数/截尾均值集合融合 (ECMWF + GFS + ICON + JMA-5km + CMA) + 模式置信度
 #   2) 免费 NOAA AviationWeather 全国 45 机场 METAR 实时云量/能见度临近同化 (T±2.5h)
 #   3) 免费 NICT 葵花-9号 (Himawari-9) 实时红外云图走廊云缝透光校验 (100~350km)
@@ -793,7 +793,7 @@ def _fetch_single_batch_data(batch, start_date_str, end_date_str):
             if aq_attempt == 1:
                 time.sleep(0.5)
 
-    # 第 4 路 (V11.1.13 升级): 5模式免费集合云量 (ECMWF + GFS + ICON + JMA-5km + CMA)，单次请求零额外费用
+    # 第 4 路 (V11.1.14 升级): 5模式免费集合云量 (ECMWF + GFS + ICON + JMA-5km + CMA)，单次请求零额外费用
     ens_models_param = ",".join(_ENSEMBLE_CLOUD_MODELS)
     ens_url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lats}&longitude={lons}"
@@ -976,7 +976,7 @@ def extract_event_records_from_raw(raw_nodes, day_offset=0, is_sunrise=False):
         if len(pm10_arr) > idx and pm10_arr[idx] is not None:
             pm10_val = float(pm10_arr[idx])
 
-        # V11.1.13 融合第 4 路: 5模式中位数/截尾均值集合融合 (ECMWF + GFS + ICON + JMA-5km + CMA) + 模式置信度
+        # V11.1.14 融合第 4 路: 5模式中位数/截尾均值集合融合 (ECMWF + GFS + ICON + JMA-5km + CMA) + 模式置信度
         ens_hc_map = entry.get("ens_hc_map") or {}
         ens_mc_map = entry.get("ens_mc_map") or {}
         ens_lc_map = entry.get("ens_lc_map") or {}
@@ -1043,7 +1043,7 @@ def extract_event_records_from_raw(raw_nodes, day_offset=0, is_sunrise=False):
                     # 死黑厚云/浓雾漫射锁死
                     lc = max(lc, 62.0)
 
-        # V11.1.13 融合第 5 路: 当日 T±2.5h 全国机场 METAR 实时云量/能见度同化 (55km 高斯权重，根治单点云量虚报/漏报)
+        # V11.1.14 融合第 5 路: 当日 T±2.5h 全国机场 METAR 实时云量/能见度同化 (55km 高斯权重，根治单点云量虚报/漏报)
         eff_vis_km = min(vis_km, win_min_vis if win_min_vis < 10.0 else vis_km)
         if day_offset == 0:
             metar_list = _fetch_china_metar_observations()
@@ -1146,7 +1146,7 @@ def js_round(val):
 
 
 def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km, rh, ray_trans, aod, win_rh=None, dd_val=None, win_dd=None, pp=0.0, wmo_code=0, win_fog_code=0, blh_m=600.0, pm25_val=22.0, pm10_val=35.0):
-    """单点核心物理算分函数 (V11.1.13 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
+    """单点核心物理算分函数 (V11.1.14 与小程序端 scoringCore.js computePhysicalScore 100% 逐字数学同构，全网格分差 0.0)"""
     high_cloud = float(high_cloud)
     mid_cloud = float(mid_cloud)
     low_mid_cloud = float(low_mid_cloud)
@@ -1383,6 +1383,9 @@ def compute_physical_score_point_py(high_cloud, mid_cloud, low_mid_cloud, vis_km
         effective_vis_km = min(effective_vis_km, eff_rain_vis_cap)
 
     effective_aod = aod
+    if pm25_val > 35.0:
+        pm25_equiv_aod = min(0.95, 0.15 + (((pm25_val - 35.0) / 72.0) ** 1.15) * 0.48)
+        effective_aod = max(effective_aod, pm25_equiv_aod)
     if effective_vis_km < 10.0:
         fog_equiv_aod = min(0.95, (3.912 / max(0.8, effective_vis_km)) * 0.32)
         effective_aod = max(effective_aod, fog_equiv_aod)
@@ -1669,7 +1672,7 @@ def compute_2d_gridded_raytracing_vividness(records, lats, lons, land_mask, is_s
             serial_ceiling = min(near_mid_min_trans * 1.12 + 0.06, far_wall_bottleneck * 1.22 + 0.10)
             effective_corridor_trans = min(corridor_trans_acc, 0.35 * corridor_trans_acc + 0.65 * serial_ceiling)
             ray_trans = max(5.0, min(99.0, effective_corridor_trans * 100.0))
-            # V11.1.13 葵花-9号实时红外云图 100~350km 走廊云缝校验 (仅在实时切片新鲜且与NWP分歧>18%时平滑校准)
+            # V11.1.14 葵花-9号实时红外云图 100~350km 走廊云缝校验 (仅在实时切片新鲜且与NWP分歧>18%时平滑校准)
             if _sat_ir_tile is not None:
                 sat_ct = _sample_himawari_corridor_trans(_sat_ir_tile, lat, float(lons[c]), u_north, u_east)
                 if sat_ct is not None and abs(sat_ct - ray_trans) > 18.0:
@@ -1910,7 +1913,7 @@ def compute_grid_hourly_diff_summary(new_grid, old_b64_token, land_mask, new_c33
 
 def archive_daily_history_to_gitee(cities_337_dict, target_date_str):
     """
-    LOHUI V11.1.13 铁律 13 云端 337 城月度历史霞光日历自动归档:
+    LOHUI V11.1.14 铁律 13 云端 337 城月度历史霞光日历自动归档:
     - 按月归档至 Gitee 同仓库 history_calendar_YYYY-MM.json (仅 ~45KB/月)
     - 严禁修改或删除任何 d < target_date_str 的历史日期；
     - 当日朝霞在北京时间 08:00 后永久锁定，当日晚霞在 19:00 后永久锁定。
@@ -2823,7 +2826,7 @@ def render_sunsetbot_map(target_date_str, is_sunrise=False, output_png=None, run
 
     if run_all_modes:
         print("=" * 78)
-        print(f"[LOHUI V11.1.13 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
+        print(f"[LOHUI V11.1.14 四源超清光路引擎] 正在拉取全国 {len(all_nodes)} 个控制点 4 路卫星与实测数据")
         print(f"  -> 数据源: 5模式集合(ECMWF/GFS/ICON/JMA-5km/CMA) + CAMS气溶胶 + 全国45机场METAR实况 + 葵花-9号实时红外云缝")
         print(f"  -> 光路积分: 500km 连续20步射线积分 + DEM高原盆地遮挡修正 | 0.1分无损Uint16编码")
         print("=" * 78)
